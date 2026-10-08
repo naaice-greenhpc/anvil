@@ -1,0 +1,624 @@
+From bafc3643b2a60c2642a6a224839e7db16b0a7ed2 Mon Sep 17 00:00:00 2001
+From: Fritjof Steinert <fritjof.steinert@hhi.fraunhofer.de>
+Date: Tue, 29 Sep 2026 10:02:54 +0200
+Subject: [PATCH 1/2] Offload the encoder's forward DCT2 to a network-attached
+ accelerator
+
+With NX2_HIL_NAA on, CMake builds the NAA HIL library from lib/ of the anvil checkout named by
+NX2_ANVIL_DIR and sets ENABLE_NAA_HIL, so a build with the option off is the unchanged codec.
+TrQuant::xT hands 10-bit DCT2 blocks from 4x4 to 64x64 without LFNST to the accelerator when
+--NaaHilMode is 1 (remote NAA) or 2 (local software test). NaaHilLib/Dct2Naa holds the client and
+the software kernel, which reuses the codec's own fastFwdTrans table. NX2_MAX_NONZERO_TU_SIZE=32
+reproduces the VVC zero-out for the zero-out accelerator build.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ CMakeLists.txt                      |   7 +
+ source/App/EncoderApp/EncAppCfg.cpp |  16 +++
+ source/Lib/CommonLib/CMakeLists.txt |   3 +
+ source/Lib/CommonLib/CommonDef.h    |   9 ++
+ source/Lib/CommonLib/TrQuant.cpp    |  29 ++++
+ source/Lib/CommonLib/TrQuant.h      |  12 ++
+ source/Lib/CommonLib/TypeDef.h      |   4 +
+ source/Lib/EncoderLib/EncCfg.h      |   6 +
+ source/Lib/EncoderLib/EncLib.cpp    |   6 +
+ source/Lib/NaaHilLib/CMakeLists.txt |  10 ++
+ source/Lib/NaaHilLib/Dct2Naa.cpp    | 198 ++++++++++++++++++++++++++++
+ source/Lib/NaaHilLib/Dct2Naa.h      | 110 ++++++++++++++++
+ 12 files changed, 410 insertions(+)
+ create mode 100644 source/Lib/NaaHilLib/CMakeLists.txt
+ create mode 100644 source/Lib/NaaHilLib/Dct2Naa.cpp
+ create mode 100644 source/Lib/NaaHilLib/Dct2Naa.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 29cacbb..5f3f550 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -95,6 +95,7 @@ endif()
+ 
+ set(PATH_TO_DIRECTORY_ROOT_SADL "../../../thirdparty/sadl")
+ 
++set( NX2_HIL_NAA OFF CACHE BOOL "If NX2_HIL_NAA is on, the DCT2 can be offloaded to a network-attached accelerator" )
+ set( NX2_EXTENSION_360_VIDEO OFF CACHE BOOL "If NX2_EXTENSION_360_VIDEO is on, 360Lib will be added" )
+ set( NX2_EXTENSION_HDRTOOLS OFF CACHE BOOL "If NX2_EXTENSION_HDRTOOLS is on, HDRLib will be added" )
+ 
+@@ -208,6 +209,12 @@ if( CCACHE_FOUND )
+   set_property( GLOBAL PROPERTY RULE_LAUNCH_LINK ccache )
+ endif()
+ 
++if( NX2_HIL_NAA )
++  set( LOG_LEVEL "ULOG_LEVEL_ERROR" CACHE STRING "ulog level of the NAA HIL code, e.g. ULOG_LEVEL_INFO" )
++  add_compile_definitions( ENABLE_NAA_HIL=1 LOG_LEVEL=${LOG_LEVEL} )
++  add_subdirectory( "source/Lib/NaaHilLib" )
++endif()
++
+ # add needed subdirectories
+ add_subdirectory( "source/Lib/CommonLib" )
+ if( NX2_EXTENSION_360_VIDEO )
+diff --git a/source/App/EncoderApp/EncAppCfg.cpp b/source/App/EncoderApp/EncAppCfg.cpp
+index 66236d8..5b67e26 100644
+--- a/source/App/EncoderApp/EncAppCfg.cpp
++++ b/source/App/EncoderApp/EncAppCfg.cpp
+@@ -58,6 +58,9 @@ template<class T1, class T2> static inline std::istream &operator>>(std::istream
+ 
+ #include "CommonLib/dtrace_next.h"
+ #include "CommonLib/ProfileTierLevel.h"
++#if ENABLE_NAA_HIL
++#include "NaaHilLib/NaaHilTypes.h"
++#endif
+ 
+ #define MACRO_TO_STRING_HELPER(val) #val
+ #define MACRO_TO_STRING(val)        MACRO_TO_STRING_HELPER(val)
+@@ -2012,8 +2015,21 @@ bool EncAppCfg::parseCfg(int argc, char *argv[], EncCfg *encCfg)
+       "Specifies the persistence of the target neural-network post-processing filter for the current layer");
+   }
+ 
++#if ENABLE_NAA_HIL
++  int naaHilModeInt = 0;
++  opts.addOptions()(
++    "NaaHilMode", naaHilModeInt,
++    "DCT2 offload to a network-attached accelerator (NAA). 0: off, 1: remote NAA, 2: local software test");
++#endif
++
+   po::ErrorReporter              err;
+   const std::list<const char *> &argv_unhandled = po::scanArgv(opts, argc, (const char **)argv, err);
++#if ENABLE_NAA_HIL
++#ifndef ULOG_BUILD_DISABLED
++  ulog_output_level_set_all(LOG_LEVEL);
++#endif
++  encCfg->m_naaHilMode = static_cast<NaaHilMode>(naaHilModeInt);
++#endif
+ 
+   if (encCfg->m_gopBasedRPREnabledFlag)
+   {
+diff --git a/source/Lib/CommonLib/CMakeLists.txt b/source/Lib/CommonLib/CMakeLists.txt
+index 88467d4..9ef4f47 100644
+--- a/source/Lib/CommonLib/CMakeLists.txt
++++ b/source/Lib/CommonLib/CMakeLists.txt
+@@ -103,6 +103,9 @@ macro( define_CommonXLib_target LIB_NAME )
+   target_include_directories( ${LIB_NAME} PUBLIC . .. ./x86 ../libmd5  )
+   target_include_directories( ${LIB_NAME} PUBLIC SYSTEM ../../../thirdparty )
+   target_link_libraries( ${LIB_NAME} )
++  if( NX2_HIL_NAA )
++    target_link_libraries( ${LIB_NAME} -Wl,--whole-archive NaaHilLib -Wl,--no-whole-archive )
++  endif()
+ 
+   # set the folder where to place the projects
+   set_target_properties( ${LIB_NAME} PROPERTIES FOLDER lib )
+diff --git a/source/Lib/CommonLib/CommonDef.h b/source/Lib/CommonLib/CommonDef.h
+index d048f96..12e26a4 100644
+--- a/source/Lib/CommonLib/CommonDef.h
++++ b/source/Lib/CommonLib/CommonDef.h
+@@ -448,7 +448,16 @@ static constexpr int MAX_NUM_SIZES = 9;
+ 
+ static constexpr int PIC_MARGIN = 16;
+ 
++#if ENABLE_NAA_HIL
++// 32 reproduces the VVC rule, where a transform block with a side of 64 keeps only its top left
++// 32x32 coefficients. Set it from the build with -DNX2_MAX_NONZERO_TU_SIZE=32.
++#ifndef NX2_MAX_NONZERO_TU_SIZE
++#define NX2_MAX_NONZERO_TU_SIZE 256
++#endif
++static constexpr int MAX_NONZERO_TU_SIZE = NX2_MAX_NONZERO_TU_SIZE;
++#else
+ static constexpr int MAX_NONZERO_TU_SIZE = 256;
++#endif
+ 
+ // returns the size of the part of a TU that is not zero'ed out
+ static inline constexpr int getNonzeroTuSize(int s) { return std::min(s, MAX_NONZERO_TU_SIZE); }
+diff --git a/source/Lib/CommonLib/TrQuant.cpp b/source/Lib/CommonLib/TrQuant.cpp
+index dcde9f3..cf0cdc2 100644
+--- a/source/Lib/CommonLib/TrQuant.cpp
++++ b/source/Lib/CommonLib/TrQuant.cpp
+@@ -89,6 +89,10 @@ static const EnumArray<FwdTransList, TransType> fastFwdTrans = { {
+                  nullptr },
+ } };
+ 
++#if ENABLE_NAA_HIL
++const EnumArray<FwdTransList, TransType> &fastFwdTransTable() { return fastFwdTrans; }
++#endif
++
+ static const EnumArray<InvTransList, TransType> fastInvTrans = { {
+   InvTransList { fastInverseDCT2_B2, fastInverseDCT2_B4, fastInverseDCT2_B8, fastInverseDCT2_B16, fastInverseDCT2_B32,
+                  fastInverseDCT2_B64, fastInverseDCT2_B128, fastInverseDCT2_B256 },
+@@ -359,6 +363,12 @@ TrQuant::TrQuant() : m_quant(nullptr)
+ 
+ TrQuant::~TrQuant()
+ {
++#if ENABLE_NAA_HIL
++  if (m_dct2Acc.isValid())
++  {
++    m_dct2Acc->writeInvocationRecordsToFile("dct2Immediates.bin");
++  }
++#endif
+   if (m_quant)
+   {
+     delete m_quant;
+@@ -409,6 +419,16 @@ void TrQuant::init(const Quant *otherQuant, const uint32_t uiMaxTrSize, const bo
+   {
+     m_quant->init(uiMaxTrSize, bUseRDOQ, bUseRDOQTS, useSelectiveRDOQ);
+   }
++#if ENABLE_NAA_HIL
++  if (bEnc)
++  {
++    m_dct2Acc.acquire();
++    if (m_dct2Acc.isValid())
++    {
++      m_dct2Acc->init();
++    }
++  }
++#endif
+ }
+ 
+ bool TrQuant::getTransposeFlag(uint32_t intraMode)
+@@ -1287,6 +1307,15 @@ void TrQuant::xT(const TransformUnit &tu, const CompID &compID, const CPelBuf &r
+     {
+       xFwdNspt(tu, block, dstCoeff.buf, compID, shift1st + shift2nd, lfnstIdx);
+     }
++#if ENABLE_NAA_HIL
++    // The accelerator computes the 10-bit DCT2 of blocks from 4x4 to 64x64.
++    else if (m_dct2Acc && bitDepth == 10 && maxLog2TrDynamicRange == 15 && width > 2 && width <= kMaxMatrixSize &&
++             height > 2 && height <= kMaxMatrixSize && trTypeHor == TransType::DCT2 && trTypeVer == TransType::DCT2 &&
++             lfnstIdx == 0)
++    {
++      m_dct2Acc->runWait(width, height, resiBuf, int(resiStride), dstCoeff.buf);
++    }
++#endif
+     else
+     {
+       fastFwdTrans[trTypeHor][transformWidthIndex](block, tmp, shift1st, height, 0, skipWidth);
+diff --git a/source/Lib/CommonLib/TrQuant.h b/source/Lib/CommonLib/TrQuant.h
+index c2d167d..8532d80 100644
+--- a/source/Lib/CommonLib/TrQuant.h
++++ b/source/Lib/CommonLib/TrQuant.h
+@@ -48,11 +48,19 @@
+ #include "Quant.h"
+ 
+ #include "DepQuant.h"
++#if ENABLE_NAA_HIL
++#include "NaaHilLib/NaaPool.h"
++#include "NaaHilLib/Dct2Naa.h"
++#endif
+ //! \ingroup CommonLib
+ //! \{
+ 
+ typedef void FwdTrans(const TCoeff *, TCoeff *, int, int, int, int);
+ typedef void InvTrans(const TCoeff *, TCoeff *, int, int, int, int, const TCoeff, const TCoeff);
++#if ENABLE_NAA_HIL
++using FwdTransList = std::array<FwdTrans *, NUM_TRANSFORM_MATRIX_SIZES>;
++const EnumArray<FwdTransList, TransType> &fastFwdTransTable();
++#endif
+ 
+ // ====================================================================================================================
+ // Class definition
+@@ -162,6 +170,10 @@ private:
+   void (*m_invNsptNxN)(TCoeff *src, TCoeff *dst, const uint32_t mode, const uint32_t width, const uint32_t height,
+                        const int shift, int zeroOutSize, int nsptIdx, int setIdx, const int maxLog2TrDynamicRange);
+ 
++#if ENABLE_NAA_HIL
++  NaaAcceleratorGuard<NaaHilDct2> m_dct2Acc;
++#endif
++
+   // forward Transform
+   void xT(const TransformUnit &tu, const CompID &compID, const CPelBuf &resi, CoeffBuf &dstCoeff, const int width,
+           const int height);
+diff --git a/source/Lib/CommonLib/TypeDef.h b/source/Lib/CommonLib/TypeDef.h
+index 1b7c3a9..120f129 100644
+--- a/source/Lib/CommonLib/TypeDef.h
++++ b/source/Lib/CommonLib/TypeDef.h
+@@ -55,6 +55,10 @@
+ 
+ // clang-format off
+ 
++#ifndef ENABLE_NAA_HIL
++#define ENABLE_NAA_HIL                                    0 // hardware in the loop test with Network-Attached Accelerators (NAAs), set by NX2_HIL_NAA
++#endif
++
+ #define ENABLE_NNLF                                       1
+ #define NNLF_USE_FLOAT                                    0
+ 
+diff --git a/source/Lib/EncoderLib/EncCfg.h b/source/Lib/EncoderLib/EncCfg.h
+index 3bae39a..7dd89f5 100644
+--- a/source/Lib/EncoderLib/EncCfg.h
++++ b/source/Lib/EncoderLib/EncCfg.h
+@@ -41,6 +41,9 @@
+ #include "CommonLib/Slice.h"
+ 
+ #include <map>
++#if ENABLE_NAA_HIL
++#include "NaaHilLib/NaaHilTypes.h"
++#endif
+ 
+ //! \ingroup EncoderLib
+ //! \{
+@@ -1156,6 +1159,9 @@ struct EncCfg
+   int m_nnlfStartPoc { 0 };
+ #endif
+   int m_interRPL { 0 };
++#if ENABLE_NAA_HIL
++  NaaHilMode m_naaHilMode { NAA_HIL_DISABLED };
++#endif
+ };
+ 
+ //! \}
+diff --git a/source/Lib/EncoderLib/EncLib.cpp b/source/Lib/EncoderLib/EncLib.cpp
+index 6ba840e..14c6bca 100644
+--- a/source/Lib/EncoderLib/EncLib.cpp
++++ b/source/Lib/EncoderLib/EncLib.cpp
+@@ -44,6 +44,9 @@
+ #include "CommonLib/CommonDef.h"
+ #include "CommonLib/ChromaFormat.h"
+ #include "EncLibCommon.h"
++#if ENABLE_NAA_HIL
++#include "NaaHilLib/NaaPool.h"
++#endif
+ #include "CommonLib/ProfileTierLevel.h"
+ #include "CommonLib/TimeProfiler.h"
+ 
+@@ -617,6 +620,9 @@ void EncLib::init(AUWriterIf *auWriterIf)
+   m_cSliceEncoder.init(this, sps0);
+   m_cCuEncoder.init(this, &m_cEncModeCtrl, sps0);
+   m_if.initInterpolationFilter(true);
++#if ENABLE_NAA_HIL
++  NaaPool::GetInstance().setNaaMode<NaaHilDct2>(m_encCfg.m_naaHilMode);
++#endif
+ 
+   // initialize transform & quantization class
+   m_cTrQuant.init(nullptr, 1 << m_encCfg.m_log2MaxTbSize, m_encCfg.m_useRDOQ, m_encCfg.m_useRDOQTS,
+diff --git a/source/Lib/NaaHilLib/CMakeLists.txt b/source/Lib/NaaHilLib/CMakeLists.txt
+new file mode 100644
+index 0000000..6a9607e
+--- /dev/null
++++ b/source/Lib/NaaHilLib/CMakeLists.txt
+@@ -0,0 +1,10 @@
++set(NX2_ANVIL_DIR "" CACHE PATH "Checkout of the anvil repository these patches come from, which provides lib/")
++if(NOT EXISTS "${NX2_ANVIL_DIR}/lib/CMakeLists.txt")
++    message(FATAL_ERROR "NX2_ANVIL_DIR must point to the anvil checkout these patches come from")
++endif()
++add_subdirectory(${NX2_ANVIL_DIR}/lib ${CMAKE_CURRENT_BINARY_DIR}/anvil)
++
++add_library(NaaHilLib STATIC Dct2Naa.cpp Dct2Naa.h)
++target_include_directories(NaaHilLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
++target_link_libraries(NaaHilLib PUBLIC naahil::naahil PRIVATE CommonLib)
++set_target_properties(NaaHilLib PROPERTIES FOLDER lib)
+diff --git a/source/Lib/NaaHilLib/Dct2Naa.cpp b/source/Lib/NaaHilLib/Dct2Naa.cpp
+new file mode 100644
+index 0000000..e2c0e35
+--- /dev/null
++++ b/source/Lib/NaaHilLib/Dct2Naa.cpp
+@@ -0,0 +1,198 @@
++/* The copyright in this software is being made available under the BSD
++ * License, included below. This software may be subject to other third party
++ * and contributor rights, including patent rights, and no such rights are
++ * granted under this license.
++ *
++ * Copyright (c) 2010-2023, ITU/ISO/IEC
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  * Redistributions of source code must retain the above copyright notice,
++ *    this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *  * Neither the name of the ITU/ISO/IEC nor the names of its contributors may
++ *    be used to endorse or promote products derived from this software without
++ *    specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/** \file     Dct2Naa.cpp
++    \brief    DCT2 offload to a network-attached accelerator (NAA): client, software kernel and local test
++*/
++
++#include "Dct2Naa.h"
++#include "NaaPool.h"
++#include "TrQuant.h"
++
++#include <fstream>
++
++#include "json.hpp"
++
++using json = nlohmann::json;
++
++/////////////////////////////////////////////////////////////
++// NAA implementation
++/////////////////////////////////////////////////////////////
++void NaaHilDct2::initParams_()
++{
++  if (!naaAcceleratorAddress_.accelerator_description.empty())
++  {
++    std::ifstream ifs(naaAcceleratorAddress_.accelerator_description);
++    if (!ifs.is_open())
++    {
++      throw std::runtime_error("Cannot open accelerator description file: " +
++                               naaAcceleratorAddress_.accelerator_description);
++    }
++    json description;
++    ifs >> description;
++    const json &cfg = description.contains("config") ? description.at("config") : description;
++    clockRateHz_    = cfg.at("clockRate").get<double>();
++  }
++
++  byteSizesSent_.resize(1);
++
++  // Input 0: residuals
++  inPara_[0].addr        = static_cast<void *>(residuals_.data());
++  inPara_[0].single_send = false;
++  inPara_[0].size        = sizeof(int16_t) * residuals_.max_size();
++
++  // Output 0: dct2 energy
++  outPara_[0].addr        = static_cast<void *>(result_.data());
++  outPara_[0].single_send = false;
++  outPara_[0].size        = sizeof(int16_t) * result_.max_size();
++}
++
++void NaaHilDct2::runWait(const int width, const int height, const int16_t *residuals, const int resiStride,
++                         int32_t *result)
++{
++  if (width <= 0 || height <= 0 || width > kMaxMatrixSize || height > kMaxMatrixSize)
++  {
++    throw std::runtime_error("DCT2 dimensions out of supported range: " + std::to_string(width) + "x" +
++                             std::to_string(height));
++  }
++  if (resiStride == width)
++  {
++    std::memcpy(residuals_.data(), residuals, width * height * sizeof(int16_t));
++  }
++  else
++  {
++    for (int y = 0; y < height; ++y)
++    {
++      std::memcpy(&residuals_[y * width], &residuals[y * resiStride], static_cast<size_t>(width) * sizeof(int16_t));
++    }
++  }
++
++  uint8_t imm_bytes[3] = { static_cast<uint8_t>(width), static_cast<uint8_t>(height), 0 };
++  byteSizesSent_[0]    = (static_cast<uint32_t>(width * height * sizeof(int16_t)));
++  invoke(imm_bytes, byteSizesSent_);
++  busyWait();
++
++  for (int i = 0; i < height * width; i++)
++  {
++    result[i] = static_cast<int32_t>(result_[i]);
++  }
++}
++
++/////////////////////////////////////////////////////////////
++// Kernel class used for test and software NAA
++/////////////////////////////////////////////////////////////
++uint8_t Dct2Kernel::fwdTransform(struct naaice_communication_context *commCtx)
++{
++  if (commCtx->no_local_mrs != 2)
++  {
++    ulog_error("Expected 2 memory regions but got %d.", commCtx->no_local_mrs);
++    return 1; // positive error code, which is sent to client via immediate
++  }
++
++  uint8_t        width                = commCtx->immediate_bytearr[0];
++  uint8_t        height               = commCtx->immediate_bytearr[1];
++  const uint32_t transformWidthIndex  = floorLog2(width) - 1;   // nLog2WidthMinus1, since transform start from 2-point
++  const uint32_t transformHeightIndex = floorLog2(height) - 1;
++
++#ifdef NAA_DCT2_ZERO_OUT
++  int skipWidth  = width > NAA_DCT2_ZERO_OUT_SIZE ? width - NAA_DCT2_ZERO_OUT_SIZE : 0;
++  int skipHeight = height > NAA_DCT2_ZERO_OUT_SIZE ? height - NAA_DCT2_ZERO_OUT_SIZE : 0;
++#else
++  int skipWidth  = width > MAX_NONZERO_TU_SIZE ? width - MAX_NONZERO_TU_SIZE : 0;
++  int skipHeight = height > MAX_NONZERO_TU_SIZE ? height - MAX_NONZERO_TU_SIZE : 0;
++#endif
++  const int TRANSFORM_MATRIX_SHIFT = g_transformMatrixShift[TRANSFORM_FORWARD];
++
++  const int shift1st =
++    ((floorLog2(width)) + bitDepth + TRANSFORM_MATRIX_SHIFT) - maxLog2TrDynamicRange + COM16_C806_TRANS_PREC;
++  const int shift2nd = (floorLog2(height)) + TRANSFORM_MATRIX_SHIFT + COM16_C806_TRANS_PREC;
++
++  TCoeff *residuals = residuals_.data();
++  TCoeff *tmp       = tmp_.data();
++  TCoeff *buf       = buf_.data();
++
++  int16_t *input = (int16_t *)commCtx->mr_local_data[0].addr;
++  for (int i = 0; i < height * width; i++)
++  {
++    residuals[i] = static_cast<int32_t>(input[i]);
++  }
++
++  fastFwdTransTable()[TransType::DCT2][transformWidthIndex](residuals, tmp, shift1st, height, 0, skipWidth);
++  fastFwdTransTable()[TransType::DCT2][transformHeightIndex](tmp, buf, shift2nd, width, skipWidth, skipHeight);
++
++  int16_t *result = (int16_t *)commCtx->mr_local_data[1].addr;
++  for (int i = 0; i < height * width; i++)
++  {
++    result[i] = static_cast<int16_t>(buf[i]);
++  }
++
++  return 0;
++}
++
++// Auto-registration: software NAA kernel (executed before main())
++static Dct2Kernel g_dct2Kernel;
++
++static KernelRegistrar
++  g_dct2Registrar([](SwNaa &server)
++                  { server.registerKernel(HIL_DCT2, [](auto *ctx) { return g_dct2Kernel.fwdTransform(ctx); }); });
++
++/////////////////////////////////////////////////////////////
++// Test class
++/////////////////////////////////////////////////////////////
++void NaaDct2Test::invoke(uint8_t immediateBytes[3], std::vector<uint32_t> &byteSizesSent)
++{
++  if (!initialized_)
++  {
++    throw std::runtime_error("NaaDct2Test client is not initialized");
++  }
++
++  naaice_mr_local              mrLocal[2] = {};
++  naaice_communication_context commCtx    = {};
++
++  commCtx.immediate_bytearr[0] = immediateBytes[0];
++  commCtx.immediate_bytearr[1] = immediateBytes[1];
++  commCtx.immediate_bytearr[2] = immediateBytes[2];
++  commCtx.immediate_bytearr[3] = 0;
++  commCtx.no_local_mrs         = 2;
++  commCtx.mr_local_data        = mrLocal;
++  mrLocal[0]                   = toNaaLocalMr_(residuals_.data(), residuals_.size());
++  mrLocal[1]                   = toNaaLocalMr_(result_.data(), result_.size());
++
++  uint8_t ret = dct2_.fwdTransform(&commCtx);
++
++  status_ = { state : NAAICE_FINISHED, user_immediate : ret, bytes_received : commCtx.bytes_received };
++}
++
++//  Auto-registration: local test class
++static TestImplementationRegistrar g_dct2TestRegistrar([](NaaPool &pool)
++                                                       { pool.registerTestImplementation<NaaHilDct2, NaaDct2Test>(); });
+diff --git a/source/Lib/NaaHilLib/Dct2Naa.h b/source/Lib/NaaHilLib/Dct2Naa.h
+new file mode 100644
+index 0000000..026cccf
+--- /dev/null
++++ b/source/Lib/NaaHilLib/Dct2Naa.h
+@@ -0,0 +1,110 @@
++/* The copyright in this software is being made available under the BSD
++ * License, included below. This software may be subject to other third party
++ * and contributor rights, including patent rights, and no such rights are
++ * granted under this license.
++ *
++ * Copyright (c) 2010-2023, ITU/ISO/IEC
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  * Redistributions of source code must retain the above copyright notice,
++ *    this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *  * Neither the name of the ITU/ISO/IEC nor the names of its contributors may
++ *    be used to endorse or promote products derived from this software without
++ *    specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/** \file     Dct2Naa.h
++    \brief    DCT2 offload to a network-attached accelerator (NAA): client, software kernel and local test (header)
++*/
++
++#pragma once
++
++#include "NaaContext.h"
++#include "SwNaa.h"
++#include "Common.h"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <map>
++#include <stdexcept>
++
++constexpr int kMaxMatrixSize = 64;
++
++class Dct2Kernel
++{
++public:
++  uint8_t fwdTransform(struct naaice_communication_context *ctx);
++
++protected:
++  alignas(64) std::array<TCoeff, MAX_TB_SIZEY * MAX_TB_SIZEY> residuals_ {};
++  alignas(64) std::array<TCoeff, MAX_TB_SIZEY * MAX_TB_SIZEY> tmp_ {};
++  alignas(64) std::array<TCoeff, MAX_TB_SIZEY * MAX_TB_SIZEY> buf_ {};
++
++private:
++  static constexpr unsigned bitDepth              = 10;
++  static constexpr unsigned maxLog2TrDynamicRange = 15;
++};
++
++class NaaHilDct2 : public BaseNaa
++{
++public:
++  static constexpr int CAPABILITY_ID = HIL_DCT2;
++
++  explicit NaaHilDct2(NaaAcceleratorAddress address) : BaseNaa(address, 1, 1)
++  {
++    assert(address.capability_id == CAPABILITY_ID);
++    capability_id_ = CAPABILITY_ID;
++    socket_id_     = address.socket_id;
++    byteSizesSent_.resize(1);
++  };
++
++  std::array<int16_t, kMaxMatrixSize * kMaxMatrixSize> &residuals() { return residuals_; }
++  std::array<int16_t, kMaxMatrixSize * kMaxMatrixSize> &result() { return result_; }
++  std::vector<uint32_t>                                 byteSizesSent_;
++
++  void runWait(const int width, const int height, const int16_t *residuals, const int resiStride, int32_t *result);
++
++protected:
++  void initParams_() override;
++
++  alignas(32) std::array<int16_t, kMaxMatrixSize * kMaxMatrixSize> residuals_ {};
++  alignas(32) std::array<int16_t, kMaxMatrixSize * kMaxMatrixSize> result_ {};
++};
++
++class NaaDct2Test : public NaaHilDct2
++{
++public:
++  explicit NaaDct2Test() : NaaHilDct2(NaaAcceleratorAddress { "", 1, NaaDct2Test::CAPABILITY_ID })
++  {
++    initialized_ = true;
++  }
++  ~NaaDct2Test() { initialized_ = false; }    // prevents naaice_disconnect_and_cleanup() in BaseNAA for test mode
++
++  void       init() override {};
++  void       invoke(uint8_t immediateBytes[3], std::vector<uint32_t> &byteSizesSent) override;
++  naa_status busyWait() override { return status_; };
++
++private:
++  naa_status status_;
++  Dct2Kernel dct2_;
++};
+\ No newline at end of file

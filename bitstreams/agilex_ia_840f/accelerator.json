@@ -1,0 +1,6 @@
+{
+  "config" : {
+    "clockRate" : 4.3E8,
+    "zeroOut" : false
+  }
+}

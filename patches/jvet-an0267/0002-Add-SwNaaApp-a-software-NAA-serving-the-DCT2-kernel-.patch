@@ -1,0 +1,172 @@
+From ee2735edc515a2d1f015729553efe12797436e78 Mon Sep 17 00:00:00 2001
+From: Fritjof Steinert <fritjof.steinert@hhi.fraunhofer.de>
+Date: Tue, 29 Sep 2026 10:02:54 +0200
+Subject: [PATCH 2/2] Add SwNaaApp, a software NAA serving the DCT2 kernel over
+ RDMA
+
+It stands in for the accelerator on a second host, so the offload path can be tested bit-exactly
+without an FPGA.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ CMakeLists.txt                     |  1 +
+ source/App/SwNaaApp/CMakeLists.txt | 65 ++++++++++++++++++++++++++++++
+ source/App/SwNaaApp/SwNaaApp.cpp   | 64 +++++++++++++++++++++++++++++
+ 3 files changed, 130 insertions(+)
+ create mode 100644 source/App/SwNaaApp/CMakeLists.txt
+ create mode 100644 source/App/SwNaaApp/SwNaaApp.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5f3f550..be1d3e0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -213,6 +213,7 @@ if( NX2_HIL_NAA )
+   set( LOG_LEVEL "ULOG_LEVEL_ERROR" CACHE STRING "ulog level of the NAA HIL code, e.g. ULOG_LEVEL_INFO" )
+   add_compile_definitions( ENABLE_NAA_HIL=1 LOG_LEVEL=${LOG_LEVEL} )
+   add_subdirectory( "source/Lib/NaaHilLib" )
++  add_subdirectory( "source/App/SwNaaApp" )
+ endif()
+ 
+ # add needed subdirectories
+diff --git a/source/App/SwNaaApp/CMakeLists.txt b/source/App/SwNaaApp/CMakeLists.txt
+new file mode 100644
+index 0000000..646d369
+--- /dev/null
++++ b/source/App/SwNaaApp/CMakeLists.txt
+@@ -0,0 +1,65 @@
++# executable
++set( EXE_NAME SwNaaApp )
++
++# get source files
++file( GLOB SRC_FILES "*.cpp" )
++
++# get include files
++file( GLOB INC_FILES "*.h" )
++
++# get additional libs for gcc on Ubuntu systems
++if( CMAKE_SYSTEM_NAME STREQUAL "Linux" )
++  if( CMAKE_CXX_COMPILER_ID STREQUAL "GNU" )
++    if( USE_ADDRESS_SANITIZER )
++      set( ADDITIONAL_LIBS asan )
++    endif()
++  endif()
++endif()
++
++# NATVIS files for Visual Studio
++if( MSVC )
++  file( GLOB NATVIS_FILES "../../VisualStudio/*.natvis" )
++  # extend the stack size on windows to 2MB
++  set( CMAKE_EXE_LINKER_FLAGS  "${CMAKE_EXE_LINKER_FLAGS} /STACK:0x200000" )
++endif()
++
++# add executable
++add_executable( ${EXE_NAME} ${SRC_FILES} ${INC_FILES} ${NATVIS_FILES} )
++include_directories(${CMAKE_CURRENT_BINARY_DIR})
++
++if( DEFINED NX2_ENABLE_TRACING )
++  if( NX2_ENABLE_TRACING )
++    target_compile_definitions( ${EXE_NAME} PUBLIC ENABLE_TRACING=1 )
++  else()
++    target_compile_definitions( ${EXE_NAME} PUBLIC ENABLE_TRACING=0 )
++  endif()
++endif()
++
++if( CMAKE_COMPILER_IS_GNUCC AND BUILD_STATIC )
++  set( ADDITIONAL_LIBS ${ADDITIONAL_LIBS} -static -static-libgcc -static-libstdc++ )
++  target_compile_definitions( ${EXE_NAME} PUBLIC ENABLE_WPP_STATIC_LINK=1 )
++endif()
++
++target_link_libraries( ${EXE_NAME} -Wl,--whole-archive
++  NaaHilLib
++  -Wl,--no-whole-archive
++  CommonLib
++  EncoderLib DecoderLib Utilities ${ADDITIONAL_LIBS} )
++
++if( CMAKE_SYSTEM_NAME STREQUAL "Linux" )
++  add_custom_command( TARGET ${EXE_NAME} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy
++                                                          $<$<CONFIG:Debug>:${CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG}/${EXE_NAME}>
++                                                          $<$<CONFIG:Release>:${CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE}/${EXE_NAME}>
++                                                          $<$<CONFIG:RelWithDebInfo>:${CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO}/${EXE_NAME}>
++                                                          $<$<CONFIG:MinSizeRel>:${CMAKE_RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL}/${EXE_NAME}>
++                                                          $<$<CONFIG:Debug>:${CMAKE_SOURCE_DIR}/bin/${EXE_NAME}Staticd>
++                                                          $<$<CONFIG:Release>:${CMAKE_SOURCE_DIR}/bin/${EXE_NAME}Static>
++                                                          $<$<CONFIG:RelWithDebInfo>:${CMAKE_SOURCE_DIR}/bin/${EXE_NAME}Staticp>
++                                                          $<$<CONFIG:MinSizeRel>:${CMAKE_SOURCE_DIR}/bin/${EXE_NAME}Staticm> )
++endif()
++
++# example: place header files in different folders
++source_group( "Natvis Files" FILES ${NATVIS_FILES} )
++
++# set the folder where to place the projects
++set_target_properties( ${EXE_NAME}  PROPERTIES FOLDER app LINKER_LANGUAGE CXX )
+diff --git a/source/App/SwNaaApp/SwNaaApp.cpp b/source/App/SwNaaApp/SwNaaApp.cpp
+new file mode 100644
+index 0000000..9851392
+--- /dev/null
++++ b/source/App/SwNaaApp/SwNaaApp.cpp
+@@ -0,0 +1,64 @@
++/* The copyright in this software is being made available under the BSD
++ * License, included below. This software may be subject to other third party
++ * and contributor rights, including patent rights, and no such rights are
++ * granted under this license.
++ *
++ * Copyright (c) 2010-2023, ITU/ISO/IEC
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  * Redistributions of source code must retain the above copyright notice,
++ *    this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *  * Neither the name of the ITU/ISO/IEC nor the names of its contributors may
++ *    be used to endorse or promote products derived from this software without
++ *    specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/** \file     SwNaaApp.cpp
++    \brief    software NAA serving the registered kernels over RDMA
++*/
++
++#include "SwNaa.h"
++#include <iostream>
++
++int main(int argc, char * /*argv*/[])
++{
++  if (argc > 1)
++  {
++    std::cout << "Server must called without any argument." << std::endl;
++    return -1;
++  }
++#ifndef ULOG_BUILD_DISABLED
++  ulog_output_level_set_all(LOG_LEVEL);
++#endif
++
++  try
++  {
++    SwNaa server(SERVER_CONNECTION_PORT);
++    server.run();
++  }
++  catch (const std::exception &e)
++  {
++    std::cerr << "Fatal error: " << e.what() << std::endl;
++    return -1;
++  }
++
++  return 0;
++}
+\ No newline at end of file
