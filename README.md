@@ -1,3 +1,5 @@
+<img src="doc/logo/anvil-logo-check.svg" alt="anvil logo" width="128" align="right">
+
 # anvil
 
 Network-attached hardware-in-the-loop (HIL) library for video codec software, a 2D-DCT-II accelerator for FPGA, and the patches that connect both to JVET-AN0267.
